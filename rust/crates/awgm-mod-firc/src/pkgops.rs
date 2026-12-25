@@ -76,6 +76,7 @@ pub enum PackageOpError {
     Fetch(String),
     Verify(String),
     Install(String),
+    Uninstall(String),
     State(String),
 }
 
@@ -87,7 +88,7 @@ impl PackageOpError {
             match &mut self {
                 Self::Busy => {}
                 Self::Refused(m) | Self::Update(m) | Self::Info(m) | Self::Fetch(m) | Self::Verify(m)
-                | Self::Install(m) | Self::State(m) => {
+                | Self::Install(m) | Self::Uninstall(m) | Self::State(m) => {
                     m.push_str("; до этого не удался opkg update: ");
                     m.push_str(update);
                 }
@@ -107,6 +108,7 @@ impl fmt::Display for PackageOpError {
             Self::Fetch(m) => write!(f, "awgm-fetch: {m}"),
             Self::Verify(m) => write!(f, "проверка артефакта: {m}"),
             Self::Install(m) => write!(f, "opkg install: {m}"),
+            Self::Uninstall(m) => write!(f, "opkg remove: {m}"),
             Self::State(m) => write!(f, "состояние пакета: {m}"),
         }
     }
@@ -156,23 +158,68 @@ impl PackageOps {
 
     /// Подготовить установку; допустима только при отсутствии пакета FIRC.
     pub fn prepare_install(&self) -> Result<Prepared<'_>, PackageOpError> {
-        self.prepare(Action::Install, || self.check_install_state().map(|()| None))
+        self.prepare_install_with(|| Ok(()))
+    }
+
+    /// Подготовить установку после дополнительной проверки, пока замок занят, до
+    /// любых команд: предусловия владельца и процесса проверяет вызывающий (B32, B33).
+    pub fn prepare_install_with(
+        &self,
+        precheck: impl FnOnce() -> Result<(), PackageOpError>,
+    ) -> Result<Prepared<'_>, PackageOpError> {
+        self.prepare(Action::Install, precheck, || self.check_install_state().map(|()| None))
     }
 
     /// Подготовить обновление; допустимо только при установленном пакете и
     /// версии в фиде новее установленной.
     pub fn prepare_upgrade(&self) -> Result<Prepared<'_>, PackageOpError> {
-        self.prepare(Action::Upgrade, || self.check_upgrade_state().map(Some))
+        self.prepare_upgrade_with(|| Ok(()))
+    }
+
+    /// Подготовить обновление после дополнительной проверки, пока замок занят, до
+    /// любых команд (B32, B33).
+    pub fn prepare_upgrade_with(
+        &self,
+        precheck: impl FnOnce() -> Result<(), PackageOpError>,
+    ) -> Result<Prepared<'_>, PackageOpError> {
+        self.prepare(Action::Upgrade, precheck, || self.check_upgrade_state().map(Some))
+    }
+
+    /// Подготовить удаление пакета; допустимо только при установленном пакете и
+    /// без команд до `remove()`.
+    pub fn prepare_uninstall(&self) -> Result<PreparedUninstall<'_>, PackageOpError> {
+        self.prepare_uninstall_with(|| Ok(()))
+    }
+
+    /// Подготовить удаление после дополнительной проверки (неактивная FIRC,
+    /// владелец) до вызова `opkg remove` (B27, B32, B33).
+    pub fn prepare_uninstall_with(
+        &self,
+        precheck: impl FnOnce() -> Result<(), PackageOpError>,
+    ) -> Result<PreparedUninstall<'_>, PackageOpError> {
+        let mut guard = self.lock.begin(Action::Uninstall).ok_or(PackageOpError::Busy)?;
+        if let Err(e) = self.check_uninstall_state().and_then(|()| precheck()) {
+            guard.fail(e.to_string());
+            return Err(e);
+        }
+        Ok(PreparedUninstall { ops: self, guard })
     }
 
     fn prepare(
         &self,
         action: Action,
+        precheck: impl FnOnce() -> Result<(), PackageOpError>,
         installed: impl FnOnce() -> Result<Option<String>, PackageOpError>,
     ) -> Result<Prepared<'_>, PackageOpError> {
         let mut guard = self.lock.begin(action).ok_or(PackageOpError::Busy)?;
         let mut update = None;
-        match installed().and_then(|installed| self.obtain(installed.as_deref(), &mut update)) {
+        match installed().and_then(|installed| {
+            let fetch = self.fetch.as_deref().ok_or_else(|| {
+                PackageOpError::Refused("загрузчик awgm-fetch неизвестен: нет AWGM_FETCH".to_owned())
+            })?;
+            precheck()?;
+            self.obtain(fetch, installed.as_deref(), &mut update)
+        }) {
             Ok((ipk, version)) => Ok(Prepared {
                 ops: self,
                 version,
@@ -223,6 +270,19 @@ impl PackageOps {
         }
     }
 
+    fn check_uninstall_state(&self) -> Result<(), PackageOpError> {
+        match self.detect()? {
+            PackageInfo::Ready { .. }
+            | PackageInfo::Unsupported(UnsupportedReason::VersionBelowMinimum { .. }) => Ok(()),
+            PackageInfo::Absent => {
+                Err(PackageOpError::Refused("пакет firc не установлен".to_owned()))
+            }
+            PackageInfo::Unsupported(UnsupportedReason::BinaryWithoutPackage { .. }) => Err(
+                PackageOpError::Refused("fircd установлен без пакета firc — удалять нечего".to_owned()),
+            ),
+        }
+    }
+
     fn detect(&self) -> Result<PackageInfo, PackageOpError> {
         detect(&self.root, MINIMUM_VERSION).map_err(|e| PackageOpError::State(e.to_string()))
     }
@@ -230,17 +290,11 @@ impl PackageOps {
     /// Проверенный ipk и его версия. `update` — вывод неудачного `opkg update`.
     fn obtain(
         &self,
+        fetch: &Path,
         installed: Option<&str>,
         update: &mut Option<String>,
     ) -> Result<(Ipk, String), PackageOpError> {
-        let fetch = self.fetch.as_deref().ok_or_else(|| {
-            PackageOpError::Refused("загрузчик awgm-fetch неизвестен: нет AWGM_FETCH".to_owned())
-        })?;
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
-            .map_err(|e| PackageOpError::State(format!("{}: {e}", self.dir.display())))?;
+        self.ensure_dir()?;
 
         // Ровно один update на действие пользователя. Его код — число фидов, списки
         // которых не скачались: сторонний мёртвый фид операцию не срывает.
@@ -285,6 +339,14 @@ impl PackageOps {
             )));
         }
         Ok((ipk, version))
+    }
+
+    fn ensure_dir(&self) -> Result<(), PackageOpError> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.dir)
+            .map_err(|e| PackageOpError::State(format!("{}: {e}", self.dir.display())))
     }
 
     fn opkg<const N: usize>(&self, args: [&OsStr; N]) -> Result<Output, String> {
@@ -429,6 +491,57 @@ impl PackageOps {
         }
         Err(PackageOpError::State(wrong))
     }
+
+    /// Версия пакета `firc` в фидах opkg по текущим спискам, без `opkg update` и
+    /// без изменения состояния. Пустая или негодная версия — отказ.
+    pub fn available_version(&self) -> Result<String, PackageOpError> {
+        self.ensure_dir()?;
+        let out = self
+            .opkg(["info".as_ref(), PACKAGE_NAME.as_ref()])
+            .map_err(PackageOpError::Info)?;
+        if !out.status.success() {
+            return Err(PackageOpError::Info(out.reason()));
+        }
+        let record = newest_record(&out.stdout, PACKAGE_NAME)
+            .map_err(|e| PackageOpError::Info(e.to_string()))?
+            .ok_or_else(|| {
+                PackageOpError::Info(format!("в фидах opkg нет пакета {PACKAGE_NAME}"))
+            })?;
+        let version = record.version;
+        if version.is_empty()
+            || version.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(PackageOpError::Info(
+                "версия пакета firc в opkg info пуста или содержит недопустимые символы".to_owned(),
+            ));
+        }
+        Ok(version)
+    }
+
+    fn remove(&self) -> Result<(), PackageOpError> {
+        let out = self
+            .opkg(["remove".as_ref(), PACKAGE_NAME.as_ref()])
+            .map_err(PackageOpError::Uninstall)?;
+        if !out.status.success() {
+            return Err(PackageOpError::Uninstall(out.reason()));
+        }
+        let mut wrong = match detect(&self.root, MINIMUM_VERSION) {
+            Ok(PackageInfo::Absent) => return Ok(()),
+            Ok(PackageInfo::Ready { version }) => {
+                format!("после opkg remove пакет firc остался (версия {version})")
+            }
+            Ok(PackageInfo::Unsupported(reason)) => {
+                format!("после opkg remove пакет firc остался: {reason}")
+            }
+            Err(e) => e.to_string(),
+        };
+        let tail = out.tail();
+        if !tail.is_empty() {
+            wrong.push_str("; вывод opkg: ");
+            wrong.push_str(&tail);
+        }
+        Err(PackageOpError::State(wrong))
+    }
 }
 
 /// Готовая к установке операция: проверенный ipk и занятый замок.
@@ -469,6 +582,46 @@ impl<'a> Prepared<'a> {
             guard.fail(e.to_string());
         }
         (result, guard)
+    }
+
+    /// Отменить подготовленную установку/обновление до `opkg`: ipk удаляется,
+    /// причина остаётся в замке до конца операции (B31, B33).
+    #[must_use = "замок возвращается вызывающему"]
+    pub fn abort(self, error: impl Into<String>) -> OpGuard<'a> {
+        let Self { ipk, mut guard, .. } = self;
+        drop(ipk);
+        guard.fail(error.into());
+        guard
+    }
+}
+
+/// Подготовленное удаление пакета под тем же замком (B27, B33).
+#[must_use = "без remove() замок освобождается только броском значения"]
+#[derive(Debug)]
+pub struct PreparedUninstall<'a> {
+    ops: &'a PackageOps,
+    guard: OpGuard<'a>,
+}
+
+impl<'a> PreparedUninstall<'a> {
+    /// Удалить пакет `firc` и сверить, что он исчез из установки. Замок
+    /// возвращается вызывающему в обоих исходах; ошибка уже записана в нём.
+    #[must_use = "вместе с замком кончается операция"]
+    pub fn remove(self) -> (Result<(), PackageOpError>, OpGuard<'a>) {
+        let Self { ops, mut guard } = self;
+        let result = ops.ensure_dir().and_then(|()| ops.remove());
+        if let Err(e) = &result {
+            guard.fail(e.to_string());
+        }
+        (result, guard)
+    }
+
+    /// Отменить удаление до `opkg remove`: причина остаётся в замке (B33).
+    #[must_use = "замок возвращается вызывающему"]
+    pub fn abort(self, error: impl Into<String>) -> OpGuard<'a> {
+        let Self { mut guard, .. } = self;
+        guard.fail(error.into());
+        guard
     }
 }
 
@@ -652,7 +805,7 @@ mod tests {
     impl Fx {
         fn new(name: &str) -> Self {
             let fx = Self { d: TmpDir::new(name), lock: Arc::default() };
-            let opkg = r#"case "$1" in update|info|install) . "$D/$1.sh" ;; *) exit 90 ;; esac"#;
+            let opkg = r#"case "$1" in update|info|install|remove) . "$D/$1.sh" ;; *) exit 90 ;; esac"#;
             let fetch = "req=$(cat)\nprintf '%s\\n' \"$req\" >> \"$D/requests\"\nout=${req##*\\\"out\\\":\\\"}\nout=${out%%\\\"*}\n. \"$D/fetch.sh\"";
             for (name, body) in [("opkg", opkg), ("awgm-fetch", fetch)] {
                 let src = fx.write(
@@ -667,6 +820,7 @@ mod tests {
             fx.hook("update", "echo Updated list of available packages");
             fx.hook("info", "cat \"$D/info\"");
             fx.hook("install", &fx.installs(VERSION));
+            fx.hook("remove", &fx.removes());
             fx.hook("fetch", "cp \"$D/source.ipk\" \"$out\"");
             fx.write("source.ipk", ipk_bytes(VERSION));
             fx.write("root/opt/etc/opkg.conf", ENTWARE_CONF);
@@ -705,6 +859,11 @@ mod tests {
         /// Скрипт удачного `opkg install`.
         fn installs(&self, version: &str) -> String {
             format!("[ -s \"$2\" ] || exit 91\nI=\"$D/root/opt/lib/opkg/info\"; mkdir -p \"$I\"; printf 'Package: firc\\nVersion: {version}\\n' > \"$I/firc.control\"")
+        }
+
+        /// Скрипт удачного `opkg remove`.
+        fn removes(&self) -> String {
+            "rm -f \"$D/root/opt/lib/opkg/info/firc.control\"".to_owned()
         }
 
         fn ops(&self) -> PackageOps {
@@ -1304,6 +1463,36 @@ mod tests {
         assert_eq!(fx.calls(), fx.whole()[..3]);
     }
 
+    // B31, B4: проверка доступной версии читает `opkg info` без update, не меняет
+    // установку и замок; отсутствие записи и негодная версия — ошибка с причиной.
+    #[test]
+    fn b31_available_version_is_read_only_and_rejects_bad_record() {
+        let fx = Fx::new("check");
+        fx.publish(
+            &format!(
+                "Package: firc\nVersion: 0.9.0-1\nStatus: install user installed\n\n{}",
+                entry("0.11.0-1", FILENAME, SHA, 5)
+            ),
+        );
+        assert_eq!(fx.ops().available_version(), Ok("0.11.0-1".to_owned()));
+        assert_eq!(fx.calls(), ["opkg info firc"]);
+        assert_eq!(fx.lock.status(), OpStatus::default());
+        assert_eq!(
+            detect(&fx.d.join("root"), MINIMUM_VERSION).unwrap(),
+            PackageInfo::Absent
+        );
+
+        fx.hook("info", "exit 0");
+        assert!(matches!(fx.ops().available_version(), Err(PackageOpError::Info(m)) if m.contains("нет пакета firc")));
+
+        fx.hook("info", "printf 'Package: firc\\nVersion: 0.11.0 bad\\nFilename: firc_x.ipk\\n'");
+        assert!(matches!(fx.ops().available_version(), Err(PackageOpError::Info(m)) if m.contains("недопустимые символы")));
+
+        fx.hook("info", "echo 'сбой info http://secret/x' >&2; exit 2");
+        let e = fx.ops().available_version().unwrap_err();
+        assert!(matches!(&e, PackageOpError::Info(m) if m.contains("сбой info [url]")), "{e}");
+    }
+
     // B33: ошибка живёт до начала следующей операции.
     #[test]
     fn b33_next_operation_clears_previous_error() {
@@ -1318,5 +1507,141 @@ mod tests {
         drop(ready);
         install(&ops).unwrap();
         assert_eq!(fx.lock.status(), OpStatus::default());
+    }
+
+    fn uninstall(ops: &PackageOps) -> Result<(), PackageOpError> {
+        let (result, guard) = ops.prepare_uninstall()?.remove();
+        drop(guard);
+        result
+    }
+
+    // B27, B31, B33: удаление — только установленного пакета (ready или старая версия);
+    // при отсутствии и бинаре без пакета отказ до команд, ошибка в замке.
+    #[test]
+    fn b31_b33_uninstall_requires_installed_package() {
+        let fx = Fx::new("un-absent");
+        let e = uninstall(&fx.ops()).unwrap_err().to_string();
+        assert!(e.contains("не установлен"), "{e}");
+        assert!(fx.calls().is_empty());
+        assert_eq!(fx.lock.status().error, Some(e));
+
+        let fx = Fx::new("un-binary");
+        fx.write("root/opt/bin/fircd", "x");
+        let e = uninstall(&fx.ops()).unwrap_err().to_string();
+        assert!(e.contains("без пакета"), "{e}");
+        assert!(fx.calls().is_empty());
+
+        for version in [VERSION, "0.9.3-1"] {
+            let fx = Fx::new("un-old");
+            fx.install_control(version);
+            assert_eq!(uninstall(&fx.ops()), Ok(()));
+            assert_eq!(fx.calls(), ["opkg remove firc"]);
+            assert!(!fx.d.join("root/opt/lib/opkg/info/firc.control").exists());
+            assert_eq!(fx.lock.status(), OpStatus::default());
+        }
+    }
+
+    // B31, B33: remove идёт один раз под замком Action::Uninstall и сверяет отсутствие
+    // пакета; код 0 без удаления и ненулевой код — отказ с текстом opkg.
+    #[test]
+    fn b31_uninstall_calls_opkg_once_and_checks_result() {
+        let fx = Fx::new("un-ok");
+        fx.install_control(VERSION);
+        let ops = fx.ops();
+        let ready = ops.prepare_uninstall().unwrap();
+        assert_eq!(
+            fx.lock.status(),
+            OpStatus { busy: true, action: Some(Action::Uninstall), error: None }
+        );
+        let (result, guard) = ready.remove();
+        assert_eq!(result, Ok(()));
+        assert_eq!(fx.calls(), ["opkg remove firc"]);
+        assert_eq!(fx.lock.status().action, Some(Action::Uninstall));
+        drop(guard);
+        assert_eq!(fx.lock.status(), OpStatus::default());
+
+        let fx = Fx::new("un-still");
+        fx.install_control(VERSION);
+        fx.hook("remove", "echo 'пакет занят' >&2; exit 0");
+        let e = uninstall(&fx.ops()).unwrap_err();
+        let text = e.to_string();
+        assert!(matches!(e, PackageOpError::State(_)), "{text}");
+        assert!(text.contains("пакет firc остался (версия 0.10.0-1)"), "{text}");
+        assert!(text.ends_with("вывод opkg: пакет занят"), "{text}");
+        assert!(fx.d.join("root/opt/lib/opkg/info/firc.control").exists());
+
+        let fx = Fx::new("un-fail");
+        fx.install_control(VERSION);
+        fx.hook("remove", "echo 'нет прав http://secret/x' >&2; exit 4");
+        let e = uninstall(&fx.ops()).unwrap_err();
+        assert_eq!(e, PackageOpError::Uninstall("нет прав [url]".into()));
+        assert!(fx.d.join("root/opt/lib/opkg/info/firc.control").exists());
+        assert_eq!(fx.lock.status().error, Some(e.to_string()));
+    }
+
+    // B33: проверка предусловий вызывающего идёт под замком до команд; её отказ
+    // записывается, а занятый замок её не зовёт; abort удаляет ipk и пишет причину.
+    #[test]
+    fn b33_precheck_runs_under_lock_before_commands_and_abort_records() {
+        let fx = Fx::new("precheck");
+        let ops = fx.ops();
+        let ready = ops
+            .prepare_install_with(|| {
+                assert_eq!(fx.lock.status().action, Some(Action::Install));
+                assert!(fx.calls().is_empty());
+                Err(PackageOpError::Refused("владелец не AWGM".into()))
+            })
+            .unwrap_err();
+        assert_eq!(ready, PackageOpError::Refused("владелец не AWGM".into()));
+        assert!(fx.calls().is_empty());
+        assert_eq!(fx.lock.status().error, Some("операция отклонена: владелец не AWGM".into()));
+
+        let fx = Fx::new("precheck-ok-abort");
+        let ops = fx.ops();
+        let ready = ops
+            .prepare_install_with(|| {
+                assert_eq!(fx.lock.status().action, Some(Action::Install));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fx.left(), ["firc.ipk"]);
+        let guard = ready.abort("fircd не остановился");
+        assert_eq!(fx.left(), Vec::<String>::new());
+        assert_eq!(fx.calls(), fx.whole()[..3]);
+        drop(guard);
+        assert_eq!(
+            fx.lock.status(),
+            OpStatus { error: Some("fircd не остановился".into()), ..OpStatus::default() }
+        );
+
+        // Занятый замок: ни проверка, ни состояние, ни команды не трогаются.
+        let fx = Fx::new("precheck-busy");
+        fx.install_control(VERSION);
+        let ops = fx.ops();
+        let held = fx.lock.begin(Action::Restart).expect("замок свободен");
+        let called = std::cell::Cell::new(false);
+        assert_eq!(
+            ops.prepare_upgrade_with(|| {
+                called.set(true);
+                Ok(())
+            })
+            .unwrap_err(),
+            PackageOpError::Busy
+        );
+        assert_eq!(
+            ops.prepare_uninstall_with(|| {
+                called.set(true);
+                Ok(())
+            })
+            .unwrap_err(),
+            PackageOpError::Busy
+        );
+        assert!(!called.get());
+        assert_eq!(
+            fx.lock.status(),
+            OpStatus { busy: true, action: Some(Action::Restart), error: None }
+        );
+        assert!(fx.calls().is_empty());
+        drop(held);
     }
 }

@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use awgm_mod_firc::{
-    Action, Failure, MINIMUM_VERSION, Manager, OpLock, PackageInfo, UnsupportedReason, detect,
+    Action, Failure, MINIMUM_VERSION, Manager, OpLock, PackageInfo, PackageManager,
+    UnsupportedReason, detect,
 };
 use awgm_proto::error::{Code, ErrorBody};
 use awgm_proto::{HEADER_CORE_VERSION, VERSION};
@@ -27,6 +28,7 @@ pub struct St {
     pub root: PathBuf,
     pub manager: Manager,
     pub lock: Arc<OpLock>,
+    pub packages: PackageManager,
 }
 
 pub fn router(st: St) -> Router {
@@ -37,6 +39,10 @@ pub fn router(st: St) -> Router {
         .route("/api/m/firc/enable", post(enable))
         .route("/api/m/firc/disable", post(disable))
         .route("/api/m/firc/restart", post(restart))
+        .route("/api/m/firc/install", post(install))
+        .route("/api/m/firc/upgrade", post(upgrade))
+        .route("/api/m/firc/uninstall", post(uninstall))
+        .route("/api/m/firc/check", post(check))
         .fallback(|| async { Fail::common(Code::NotFound, "нет такого пути") })
         .method_not_allowed_fallback(|| async { Fail::common(Code::MethodNotAllowed, "метод не поддерживается") })
         .layer(middleware::from_fn(same_version))
@@ -106,10 +112,27 @@ struct StatusOut {
     last_error: Option<String>,
     /// Состояние изменяющей операции (B33).
     op: awgm_mod_firc::OpStatus,
+    /// Версия в фидах opkg по последней проверке (B4, Q6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_version: Option<String>,
+    /// В фидах версия новее установленной.
+    #[serde(skip_serializing_if = "is_false")]
+    update_available: bool,
+    /// Причина отказа последней проверки версии.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check_error: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// B39: состояние пакета читается при каждом запросе, без кэша (B12).
 async fn status(State(st): State<St>) -> Result<Json<StatusOut>, Fail> {
+    Ok(Json(status_out(&st)?))
+}
+
+fn status_out(st: &St) -> Result<StatusOut, Fail> {
     let info = detect(&st.root, MINIMUM_VERSION).map_err(|e| Fail::common(Code::Internal, e.to_string()))?;
     let (state, version, reason) = match info {
         PackageInfo::Absent => ("absent", None, None),
@@ -123,7 +146,9 @@ async fn status(State(st): State<St>) -> Result<Json<StatusOut>, Fail> {
         }
     };
     let snapshot = st.manager.snapshot();
-    Ok(Json(StatusOut {
+    let checked = st.packages.check_snapshot();
+    let update_available = checked.update_available(version.as_deref());
+    Ok(StatusOut {
         state,
         version,
         min_version: MINIMUM_VERSION,
@@ -132,7 +157,10 @@ async fn status(State(st): State<St>) -> Result<Json<StatusOut>, Fail> {
         running: snapshot.running(),
         last_error: snapshot.last_error,
         op: st.lock.status(),
-    }))
+        latest_version: checked.latest_version,
+        update_available,
+        check_error: checked.check_error,
+    })
 }
 
 async fn operation(
@@ -177,4 +205,36 @@ async fn disable(State(st): State<St>) -> Result<StatusCode, Fail> {
 
 async fn restart(State(st): State<St>) -> Result<StatusCode, Fail> {
     operation(st, Action::Restart, Manager::restart).await
+}
+
+async fn package_operation(
+    st: St,
+    name: &'static str,
+    run: fn(&PackageManager) -> Result<(), Failure>,
+) -> Result<StatusCode, Fail> {
+    let packages = st.packages.clone();
+    let result = tokio::task::spawn_blocking(move || run(&packages))
+        .await
+        .map_err(|error| Fail::from(Failure::internal(format!("{name}: {error}"))))?;
+    result.map(|()| StatusCode::ACCEPTED).map_err(Fail::from)
+}
+
+async fn install(State(st): State<St>) -> Result<StatusCode, Fail> {
+    package_operation(st, "install", PackageManager::start_install).await
+}
+
+async fn upgrade(State(st): State<St>) -> Result<StatusCode, Fail> {
+    package_operation(st, "upgrade", PackageManager::start_upgrade).await
+}
+
+async fn uninstall(State(st): State<St>) -> Result<StatusCode, Fail> {
+    package_operation(st, "uninstall", PackageManager::start_uninstall).await
+}
+
+async fn check(State(st): State<St>) -> Result<Json<StatusOut>, Fail> {
+    let packages = st.packages.clone();
+    tokio::task::spawn_blocking(move || packages.check())
+        .await
+        .map_err(|error| Fail::from(Failure::internal(format!("check: {error}"))))?;
+    Ok(Json(status_out(&st)?))
 }

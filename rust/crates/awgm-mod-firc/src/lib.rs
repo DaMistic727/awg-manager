@@ -13,7 +13,10 @@ mod manager;
 mod opkg;
 mod oplock;
 mod package;
+mod pkgmanager;
 mod pkgops;
+#[cfg(test)]
+mod pkgtest;
 mod process;
 pub mod proxy;
 mod system;
@@ -30,7 +33,8 @@ pub use package::{
     MINIMUM_VERSION, PackageInfo, PackageStateError, UnsupportedReason, binary_path,
     compare_versions, detect, is_supported,
 };
-pub use pkgops::{PackageOpError, PackageOps, Prepared};
+pub use pkgmanager::{CheckSnapshot, IPK_DIR, PackageManager};
+pub use pkgops::{PackageOpError, PackageOps, Prepared, PreparedUninstall};
 pub use process::{
     ExitInfo, ExitWatcher, FircdProcess, LaunchRefused, LaunchSpec, ProcessControl, ReadyCancel,
     ReadyError, SpawnError, TerminateError, TrackedReadyError, WaitError,

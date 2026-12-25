@@ -6,10 +6,10 @@ mod api;
 mod log;
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use awgm_mod_firc::{Data, FIRC_SCHEMA, Manager, OpLock};
+use awgm_mod_firc::{Data, FIRC_SCHEMA, Manager, OpLock, PackageManager};
 use awgm_proto::core::Core;
 use awgm_proto::env::Env;
 use awgm_proto::exit;
@@ -66,10 +66,20 @@ async fn run_at(root: PathBuf, get: impl Fn(&str) -> Option<String>, stop: impl 
         Ok(value) => value,
         Err(e) => return fail(exit::CONFIG, e),
     };
+    let ipk_dir = if root == Path::new("/") {
+        PathBuf::from(awgm_mod_firc::IPK_DIR)
+    } else {
+        env.run_dir
+            .parent()
+            .unwrap_or(&env.run_dir)
+            .join("firc-pkg")
+    };
+    let packages = PackageManager::new(root.clone(), ipk_dir, env.fetch.clone(), manager.clone());
     let app = api::router(api::St {
         root,
         manager: manager.clone(),
         lock,
+        packages,
     });
     let server = serve(listener, app);
     let code = lifecycle(&core, &manager, crash, stop).await;
@@ -874,6 +884,310 @@ mod tests {
         let raw: Value = serde_json::from_slice(&std::fs::read(h.data()).unwrap()).unwrap();
         assert_eq!(raw["owner"], "awgm");
         assert_eq!(m.stop().await, exit::OK);
+    }
+
+    // ── D3: интеграция пакетных операций через API модуля ──────────────────
+
+    const PKG_SHA: &str = "504c14e2053fbc2d52e27511ea4b7cf0a12d184cd94039612f5383cd3a06224e";
+    const PKG_FILENAME: &str = "firc_0.10.0-1_entware_mipsel-3.4_kn.ipk";
+
+    fn gz(bytes: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        let mut e = GzEncoder::new(Vec::new(), Compression::fast());
+        e.write_all(bytes).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn ipk_bytes(version: &str) -> Vec<u8> {
+        use std::io::Write as _;
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use tar::{Builder, Header};
+        let tgz = |name: &str, body: &[u8]| {
+            let mut tar = Builder::new(Vec::new());
+            let mut header = Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, name, body).unwrap();
+            let mut e = GzEncoder::new(Vec::new(), Compression::fast());
+            e.write_all(&tar.into_inner().unwrap()).unwrap();
+            e.finish().unwrap()
+        };
+        tgz(
+            "control.tar.gz",
+            &tgz("./control", format!("Package: firc\nVersion: {version}\n").as_bytes()),
+        )
+    }
+
+    fn pkg_record(version: &str) -> String {
+        format!(
+            "Package: firc\nVersion: {version}\nDepends: libc, socat\nArchitecture: mipsel-3.4\nFilename: {PKG_FILENAME}\nSize: 2244868\nSHA256sum: {PKG_SHA}\nDescription: DNS-based routing.\n\n"
+        )
+    }
+
+    /// Корень с конфигами opkg, фидами, `info` и исходным ipk; версия пакета в фидах.
+    fn pkg_fixture(h: &mut H, version: &str) {
+        let root = h.package_root();
+        let d = &h.d;
+        for sub in ["opt/etc/opkg", "opt/var/opkg-lists", "opt/lib/opkg/info", "opt/etc/firc", "opt/bin"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        std::fs::write(
+            root.join("opt/etc/opkg.conf"),
+            "src/gz entware http://bin.entware.net/mipselsf-k3.4\ndest root /\nlists_dir ext /opt/var/opkg-lists\narch all 100\narch mipsel-3.4 160\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("opt/etc/opkg/awg_manager.conf"),
+            "src/gz hoaxisr http://repo.hoaxisr.ru/mipsel-k3.4\n",
+        )
+        .unwrap();
+        publish_pkg(h, version);
+        let r = root.clone();
+        let fetch = d.join("awgm-fetch");
+        let body = format!(
+            "D='{}'\n\
+             cat >/dev/null\n\
+             if [ -p \"$D/fetch.gate\" ]; then\n\
+               exec 8< \"$D/fetch.gate\"\n\
+               printf x > \"$D/fetch.started\"\n\
+               read _ <&8\n\
+             fi\n\
+             cp \"$D/source.ipk\" \"$D/firc-pkg/firc.ipk\"\n",
+            d.display()
+        );
+        script(&fetch, &body);
+        let opkg_body = format!(
+            "D='{}'\nR='{}'\n\
+             case \"$1\" in\n\
+               update) exit 0 ;;\n\
+               info) cat \"$D/info\" ;;\n\
+               install)\n\
+                 if [ -f \"$D/install.fail\" ]; then echo 'install failed' >&2; exit 1; fi\n\
+                 if [ -p \"$D/opkg.install-gate\" ]; then\n\
+                   exec 8< \"$D/opkg.install-gate\"\n\
+                   printf x > \"$D/install.started\"\n\
+                   read _ <&8\n\
+                 fi\n\
+                 mkdir -p \"$R/opt/lib/opkg/info\"\n\
+                 printf 'Package: firc\\nVersion: %s\\n' \"$(cat \"$D/next.version\")\" > \"$R/opt/lib/opkg/info/firc.control\"\n\
+                 exit 0 ;;\n\
+               remove)\n\
+                 if [ -f \"$D/remove.fail\" ]; then echo 'remove failed' >&2; exit 1; fi\n\
+                 rm -f \"$R/opt/lib/opkg/info/firc.control\" \"$R/opt/etc/firc/disabled\"\n\
+                 exit 0 ;;\n\
+               *) echo unknown >&2; exit 90 ;;\n\
+             esac\n",
+            d.display(),
+            r.display()
+        );
+        script(&root.join("opt/bin/opkg"), &opkg_body);
+        h.env.insert(ev::FETCH, fetch.to_string_lossy().into_owned());
+    }
+
+    fn publish_pkg(h: &H, version: &str) {
+        let root = h.package_root();
+        let d = &h.d;
+        std::fs::write(d.join("next.version"), version).unwrap();
+        std::fs::write(d.join("source.ipk"), ipk_bytes(version)).unwrap();
+        let entry = pkg_record(version);
+        std::fs::write(d.join("info"), &entry).unwrap();
+        let other = "Package: zlib\nVersion: 1.3.1-1\nFilename: zlib_1.3.1-1_mipsel-3.4.ipk\nSize: 10\nSHA256sum: 00\n\n";
+        std::fs::write(root.join("opt/var/opkg-lists/entware"), gz(other.as_bytes())).unwrap();
+        std::fs::write(
+            root.join("opt/var/opkg-lists/hoaxisr"),
+            gz(format!("{other}{entry}").as_bytes()),
+        )
+        .unwrap();
+    }
+
+    fn wait_invalidation(h: &H, reason: &'static str) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = std::sync::Mutex::new(Some(tx));
+        h.fake.on("POST", "/events", move |r| {
+            if r.body["resource"] == RESOURCE_STATUS
+                && r.body["reason"] == reason
+                && let Some(tx) = tx.lock().unwrap().take()
+            {
+                let _ = tx.send(());
+            }
+        });
+        rx
+    }
+
+    // B31, B33, B32, B42: API модуля — установка, проверка версии, обновление, отказ
+    // удаления при активном праве и удаление с сохранением конфигурации.
+    #[tokio::test]
+    async fn firc_d3_package_endpoints_install_check_upgrade_uninstall() {
+        let mut h = H::new("d3-pkg").await;
+        exclusive_rules(&h.fake, Arc::new(std::sync::Mutex::new(None)));
+        std::fs::create_dir_all(h.root.join("opt/etc/firc")).unwrap();
+        std::fs::write(h.root.join("opt/etc/firc/firc.conf"), "conf: user\n").unwrap();
+        pkg_fixture(&mut h, "0.10.0-1");
+        let m = h.started().await;
+
+        let (st, v) = h.status().await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["state"], "absent");
+        assert_eq!(v["owner"], "user");
+        assert!(v.get("latestVersion").is_none());
+
+        let (st, v) = h.call_at("POST", "/api/m/firc/check", Some(VERSION), "").await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["latestVersion"], "0.10.0-1");
+        assert!(v.get("updateAvailable").is_none());
+        assert!(v.get("checkError").is_none());
+
+        let installed = wait_invalidation(&h, "install");
+        let (st, v) = h.call_at("POST", "/api/m/firc/install", Some(VERSION), "").await;
+        assert_eq!((st, v), (202, Value::Null));
+        installed.await.unwrap();
+        let (st, v) = h.status().await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["state"], "ready");
+        assert_eq!(v["version"], "0.10.0-1");
+        assert_eq!(v["owner"], "awgm");
+        assert_eq!(v["running"], false);
+        assert_eq!(v["op"], json!({"busy": false}));
+        assert!(h.root.join("opt/etc/firc/disabled").exists());
+        assert_eq!(std::fs::read_to_string(h.root.join("opt/etc/firc/firc.conf")).unwrap(), "conf: user\n");
+
+        publish_pkg(&h, "0.11.0-1");
+        let (st, v) = h.call_at("POST", "/api/m/firc/check", Some(VERSION), "").await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["latestVersion"], "0.11.0-1");
+        assert_eq!(v["updateAvailable"], true);
+        assert!(v.get("checkError").is_none());
+
+        let upgraded = wait_invalidation(&h, "upgrade");
+        let (st, v) = h.call_at("POST", "/api/m/firc/upgrade", Some(VERSION), "").await;
+        assert_eq!((st, v), (202, Value::Null));
+        upgraded.await.unwrap();
+        let (st, v) = h.status().await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["state"], "ready");
+        assert_eq!(v["version"], "0.11.0-1");
+        assert_eq!(v["owner"], "awgm");
+        assert_eq!(std::fs::read_to_string(h.root.join("opt/etc/firc/firc.conf")).unwrap(), "conf: user\n");
+
+        // Право группы у FIRC — удаление пакета отклоняется до команд.
+        h.fake.rule("GET", "/exclusive", 200, json!({"group": "routing", "holder": "firc"}));
+        let (st, v) = h.call_at("POST", "/api/m/firc/uninstall", Some(VERSION), "").await;
+        assert_eq!((st, v["code"].as_str()), (409, Some("firc.active")), "{v}");
+        assert!(h.root.join("opt/lib/opkg/info/firc.control").exists());
+
+        h.fake.rule("GET", "/exclusive", 200, json!({"group": "routing"}));
+        let uninstalled = wait_invalidation(&h, "uninstall");
+        let (st, v) = h.call_at("POST", "/api/m/firc/uninstall", Some(VERSION), "").await;
+        assert_eq!((st, v), (202, Value::Null));
+        uninstalled.await.unwrap();
+        let (st, v) = h.status().await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["state"], "absent");
+        assert_eq!(v["owner"], "user");
+        assert!(!h.root.join("opt/lib/opkg/info/firc.control").exists());
+        assert!(!h.root.join("opt/etc/firc/disabled").exists());
+        assert_eq!(std::fs::read_to_string(h.root.join("opt/etc/firc/firc.conf")).unwrap(), "conf: user\n");
+        assert_eq!(m.stop().await, exit::OK);
+    }
+
+    // B33/B42: обрыв HTTP-клиента не отменяет уже начатую пакетную операцию: обновление
+    // доходит до конца, метка и новый пакет на месте.
+    #[tokio::test]
+    async fn firc_d3_package_http_disconnect_does_not_cancel() {
+        let mut h = H::new("d3-disc").await;
+        exclusive_rules(&h.fake, Arc::new(std::sync::Mutex::new(None)));
+        pkg_fixture(&mut h, "0.10.0-1");
+        ready_root(&h.root);
+        script(&h.root.join("opt/bin/fircd"), "exit 0");
+        write_owner(&h.data(), "awgm");
+        std::fs::write(h.root.join("opt/etc/firc/disabled"), "").unwrap();
+        publish_pkg(&h, "0.11.0-1");
+        fifo(&h.d.join("fetch.started"));
+        fifo(&h.d.join("fetch.gate"));
+        let gate_path = h.d.join("fetch.gate");
+        let gate = std::fs::OpenOptions::new().read(true).write(true).open(&gate_path).unwrap();
+        let m = h.started().await;
+
+        let started_path = h.d.join("fetch.started");
+        let started = tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut b = [0u8; 1];
+            std::fs::File::open(started_path).unwrap().read_exact(&mut b).unwrap();
+        });
+        let done = wait_invalidation(&h, "upgrade");
+        let mut stream = tokio::net::UnixStream::connect(h.sock()).await.unwrap();
+        {
+            use tokio::io::AsyncWriteExt;
+            let req = format!(
+                "POST /api/m/firc/upgrade HTTP/1.1\r\nHost: localhost\r\n{HEADER_CORE_VERSION}: {VERSION}\r\nContent-Length: 0\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+        }
+        drop(stream);
+        started.await.unwrap();
+        let (st, v) = h.status().await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["op"], json!({"busy": true, "action": "upgrade"}));
+        let (st, v) = h.call_at("POST", "/api/m/firc/install", Some(VERSION), "").await;
+        assert_eq!((st, v["code"].as_str()), (409, Some("firc.busy")), "{v}");
+
+        use std::io::Write;
+        let mut gate = gate;
+        gate.write_all(b"x\n").unwrap();
+        gate.flush().unwrap();
+        done.await.unwrap();
+        let (st, v) = h.status().await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["version"], "0.11.0-1");
+        assert_eq!(v["op"], json!({"busy": false}));
+        assert_eq!(m.stop().await, exit::OK);
+    }
+
+    // B31/B42: остановка модуля во время `opkg install` не ждёт его конца; opkg в
+    // своём сеансе дожидается и доводит установку, метка и владелец записаны до.
+    #[tokio::test]
+    async fn firc_d3_module_stop_during_opkg_lets_it_finish() {
+        let mut h = H::new("d3-stop").await;
+        exclusive_rules(&h.fake, Arc::new(std::sync::Mutex::new(None)));
+        pkg_fixture(&mut h, "0.10.0-1");
+        let gate = h.d.join("opkg.install-gate");
+        let started_path = h.d.join("install.started");
+        fifo(&gate);
+        fifo(&started_path);
+        let gate_file = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+        let m = h.started().await;
+
+        let started = tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut b = [0u8; 1];
+            std::fs::File::open(started_path).unwrap().read_exact(&mut b).unwrap();
+            b[0]
+        });
+        let done = wait_invalidation(&h, "install");
+        let (st, v) = h.call_at("POST", "/api/m/firc/install", Some(VERSION), "").await;
+        assert_eq!((st, v), (202, Value::Null));
+        assert_eq!(started.await.unwrap(), b'x');
+        assert!(!h.root.join("opt/lib/opkg/info/firc.control").exists());
+
+        assert_eq!(m.stop().await, exit::OK);
+        // Модуль уже остановлен, а opkg всё ещё ждёт ворот и пакет не поставлен.
+        assert!(!h.root.join("opt/lib/opkg/info/firc.control").exists());
+        let raw: Value = serde_json::from_slice(&std::fs::read(h.data()).unwrap()).unwrap();
+        assert_eq!(raw["owner"], "awgm");
+        assert!(h.root.join("opt/etc/firc/disabled").exists());
+
+        use std::io::Write;
+        let mut gate_file = gate_file;
+        gate_file.write_all(b"x\n").unwrap();
+        gate_file.flush().unwrap();
+        done.await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(h.root.join("opt/lib/opkg/info/firc.control")).unwrap(),
+            "Package: firc\nVersion: 0.10.0-1\n"
+        );
     }
 
 }
