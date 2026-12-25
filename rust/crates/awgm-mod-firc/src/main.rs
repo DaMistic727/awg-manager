@@ -297,6 +297,32 @@ mod tests {
         assert_eq!(0, unsafe { libc::mkfifo(raw.as_ptr(), 0o600) });
     }
 
+    /// Слушает ли этот процесс сокет по пути `path`. `/proc/net/unix` даёт inode
+    /// слушателя, `/proc/self/fd` — открыт ли он здесь. `connect` не годится: в общем
+    /// процессе тестов другой тест может форкнуть команду, и до `exec` она наследует
+    /// CLOEXEC-дескриптор слушателя, принимая соединение на мгновение.
+    fn self_listens(path: &Path) -> bool {
+        let path = path.to_string_lossy().into_owned();
+        let unix = std::fs::read_to_string("/proc/net/unix").unwrap();
+        let inodes: Vec<String> = unix
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                (cols.get(3) == Some(&"00010000") && cols.get(7).is_some_and(|p| *p == path.as_str()))
+                    .then(|| format!("socket:[{}]", cols[6]))
+            })
+            .collect();
+        if inodes.is_empty() {
+            return false;
+        }
+        std::fs::read_dir("/proc/self/fd").unwrap().flatten().any(|entry| {
+            std::fs::read_link(entry.path())
+                .ok()
+                .is_some_and(|link| inodes.iter().any(|inode| link == std::path::Path::new(inode)))
+        })
+    }
+
     fn dead(pid: u32) -> bool {
         // SAFETY: kill с сигналом 0 не разыменовывает память.
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
@@ -374,9 +400,10 @@ mod tests {
                 "op": {"busy": false},
             })
         );
+        assert!(self_listens(&h.sock()), "до остановки модуль слушает сокет");
         assert_eq!(m.stop().await, exit::OK);
         assert!(h.sock().exists(), "файл сокета снимает ядро");
-        assert!(tokio::net::UnixStream::connect(h.sock()).await.is_err());
+        assert!(!self_listens(&h.sock()), "слушающий сокет модуля закрыт");
     }
 
     // B39. Состояние пакета читается в момент запроса: готовый пакет, версия ниже той, что нужна
@@ -759,6 +786,13 @@ mod tests {
         assert!(!h.data().exists());
         let start = h.fake.requests().iter().filter(|r| r.path == "/exclusive").count();
         assert_eq!(start, 0, "отказы до проверок системы не ходят в /exclusive");
+        let (st, v) = h.status().await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["owner"], "user");
+        assert_eq!(v["running"], false);
+        assert_eq!(v["op"]["busy"], false);
+        assert!(v["op"]["error"].as_str().unwrap().contains("FIRC не передан"), "{v}");
+        assert_eq!(v["lastError"], v["op"]["error"]);
         assert_eq!(m.stop().await, exit::OK);
     }
 
@@ -774,7 +808,10 @@ mod tests {
         let release = h.d.join("release");
         fifo(&armed);
         fifo(&release);
-        let release_writer = std::fs::OpenOptions::new()
+        // Держим O_RDWR до завершения adopt: иначе при закрытии последнего
+        // дескриптора записанный байт теряется, а `read` скрипта блокируется на
+        // открытии FIFO без писателя.
+        let mut release_writer = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&release)
@@ -824,11 +861,10 @@ mod tests {
             }
         });
         use std::io::Write;
-        let mut writer = release_writer;
-        writer.write_all(b"x\n").unwrap();
-        writer.flush().unwrap();
-        drop(writer);
+        release_writer.write_all(b"x\n").unwrap();
+        release_writer.flush().unwrap();
         rx.recv().await.expect("adopt должен завершиться после обрыва клиента");
+        drop(release_writer);
         let (st, status) = h.status().await;
         assert_eq!(st, 200, "{status}");
         assert_eq!(status["owner"], "awgm");

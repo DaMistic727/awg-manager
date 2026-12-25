@@ -1420,6 +1420,7 @@ mod tests {
         manager: Manager,
         crash: mpsc::UnboundedReceiver<ExitInfo>,
         holder: Arc<StdMutex<Option<String>>>,
+        delete_fail: Arc<StdMutex<Option<u16>>>,
     }
 
     impl Drop for Fx {
@@ -1451,7 +1452,11 @@ mod tests {
         }
     }
 
-    fn exclusive_rules(fake: &FakeCore, holder: Arc<StdMutex<Option<String>>>) {
+    fn exclusive_rules(
+        fake: &FakeCore,
+        holder: Arc<StdMutex<Option<String>>>,
+        delete_fail: Arc<StdMutex<Option<u16>>>,
+    ) {
         fake.rule("GET", "/exclusive", 200, exclusive_body(&holder.lock().unwrap()));
         let f = fake.clone();
         let h = Arc::clone(&holder);
@@ -1476,7 +1481,17 @@ mod tests {
         });
         let f = fake.clone();
         let h = Arc::clone(&holder);
+        let d = Arc::clone(&delete_fail);
         fake.on("DELETE", "/exclusive", move |_| {
+            if let Some(status) = *d.lock().unwrap() {
+                f.rule(
+                    "DELETE",
+                    "/exclusive",
+                    status,
+                    json!({"code": "internal", "message": "delete failed"}),
+                );
+                return;
+            }
             *h.lock().unwrap() = None;
             f.rule("GET", "/exclusive", 200, exclusive_body(&None));
             f.rule("DELETE", "/exclusive", 204, json!(null));
@@ -1520,7 +1535,8 @@ mod tests {
             }
             let fake = FakeCore::start(&d.join("c.sock")).await;
             let holder = Arc::new(StdMutex::new(None));
-            exclusive_rules(&fake, Arc::clone(&holder));
+            let delete_fail = Arc::new(StdMutex::new(None));
+            exclusive_rules(&fake, Arc::clone(&holder), Arc::clone(&delete_fail));
             let core = Core::new(d.join("c.sock"), "firc".parse().unwrap());
             let store = awgm_store::load::<Data>(data_file.clone(), crate::FIRC_SCHEMA, |w| log::warn(w)).unwrap();
             let lock = Arc::new(OpLock::default());
@@ -1556,6 +1572,7 @@ mod tests {
                 manager,
                 crash,
                 holder,
+                delete_fail,
             };
             fx.default_s99();
             fx.default_fircd();
@@ -2033,6 +2050,24 @@ mod tests {
         assert!(!fx.manager.snapshot().running());
     }
 
+    // B7/B25: отказ поставить метку после получения права подтверждает
+    // освобождение трафика (`--release`) и возвращает право; fircd не стартует.
+    #[tokio::test]
+    async fn b25_enable_flag_failure_releases_taken_right() {
+        let fx = Fx::owner_awgm("enable-flag-fail").await;
+        let flag = fx.root.join("opt/etc/firc/disabled");
+        std::os::unix::fs::symlink(fx.d.join("nowhere/flag"), &flag).unwrap();
+        let error = fx.enable().await.unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (500, "internal"), "{error:?}");
+        assert!(error.message.contains("метка"), "{}", error.message);
+        assert_eq!(fx.holder.lock().unwrap().as_deref(), None);
+        let args = fx.args();
+        assert_eq!(args.len(), 1, "{args:?}");
+        assert!(args[0].ends_with("--release"), "{args:?}");
+        assert_eq!(fx.start_pids().len(), 0);
+        assert!(fx.manager.snapshot().last_error.unwrap().contains("метка"));
+    }
+
     // B8/B25/B32: disable останавливает дочерний fircd, подтверждает --release
     // и освобождает право; владелец и метка остаются AWGM, sing-box не трогаем.
     #[tokio::test]
@@ -2322,4 +2357,108 @@ mod tests {
             1
         );
     }
+    // B36/B25: отказ освобождения права при возврате откатывает метку и
+    // работавший принадлежащий процесс; владелец остаётся AWGM.
+    #[tokio::test]
+    async fn b36_return_free_right_failure_rolls_back_to_running_awgm() {
+        let fx = Fx::new("return-free-fail").await;
+        fx.adopt().await.unwrap();
+        let old = fx.last_pid();
+        *fx.delete_fail.lock().unwrap() = Some(500);
+        let error = fx.return_to_user().await.unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (500, "internal"), "{error:?}");
+        assert!(error.message.contains("delete failed"), "{}", error.message);
+        assert_eq!(fx.manager.owner(), Owner::Awgm);
+        assert!(fx.flag());
+        assert_eq!(fx.holder.lock().unwrap().as_deref(), Some("firc"));
+        assert!(fx.manager.snapshot().running());
+        assert!(dead(old));
+        assert_eq!(fx.start_pids().len(), 2);
+        assert!(!fx.s99().iter().any(|l| l.ends_with(" start")));
+    }
+
+    // B36/B13: ошибка записи владельца при возврате возвращает метку и право,
+    // восстанавливает процесс; владелец остаётся AWGM.
+    #[tokio::test]
+    async fn b36_return_owner_write_failure_rolls_back() {
+        let fx = Fx::new("return-owner-fail").await;
+        fx.adopt().await.unwrap();
+        let old = fx.last_pid();
+        let part = fx.data_file.with_file_name("firc.json.part");
+        fs::create_dir_all(part.join("block")).unwrap();
+        let error = fx.return_to_user().await.unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (500, "internal"), "{error:?}");
+        assert_eq!(fx.manager.owner(), Owner::Awgm);
+        assert!(fx.flag());
+        assert_eq!(fx.holder.lock().unwrap().as_deref(), Some("firc"));
+        assert!(fx.manager.snapshot().running());
+        assert!(dead(old));
+        assert_eq!(fx.start_pids().len(), 2);
+        assert!(!fx.s99().iter().any(|l| l.ends_with(" start")));
+    }
+
+    // B36: сбой снятия метки при возврате откатывает процесс и оставляет
+    // владельца AWGM с правом FIRC; S99firc не запускается.
+    #[tokio::test]
+    async fn b36_return_flag_removal_failure_rolls_back() {
+        let fx = Fx::new("return-flag-fail").await;
+        fx.adopt().await.unwrap();
+        let old = fx.last_pid();
+        let flag = fx.root.join("opt/etc/firc/disabled");
+        fs::remove_file(&flag).unwrap();
+        fs::create_dir(&flag).unwrap();
+        let error = fx.return_to_user().await.unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (500, "internal"), "{error:?}");
+        assert!(error.message.contains("снять метку"), "{}", error.message);
+        assert_eq!(fx.manager.owner(), Owner::Awgm);
+        assert_eq!(fx.holder.lock().unwrap().as_deref(), Some("firc"));
+        assert!(fx.manager.snapshot().running());
+        assert!(dead(old));
+        assert_eq!(fx.start_pids().len(), 2);
+        assert!(!fx.s99().iter().any(|l| l.ends_with(" start")));
+    }
+
+    // B33/B35/B6: остановка модуля отменяет ожидание готовности, добивает и
+    // перехватывает запускавшийся fircd; второй экземпляр не остаётся.
+    #[tokio::test]
+    async fn b33_b35_shutdown_cancels_readiness_wait_and_reaps_child() {
+        let fx = Fx::new("cancel-ready").await;
+        let armed = fx.d.join("armed");
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = std::ffi::CString::new(armed.as_os_str().as_bytes()).unwrap();
+            // SAFETY: валидный C-путь, память не сохраняется.
+            assert_eq!(0, unsafe { libc::mkfifo(raw.as_ptr(), 0o600) });
+        }
+        let start = format!(
+            "printf x > '{}'\ntrap 'exit 0' TERM\nwhile :; do sleep 0.05; done",
+            armed.display()
+        );
+        fx.custom_fircd(&start);
+        let m = fx.manager.clone();
+        let adopt = tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || m.adopt()).await.unwrap()
+        });
+        let armed_path = armed.clone();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut byte = [0u8; 1];
+            std::fs::File::open(&armed_path)
+                .unwrap()
+                .read_exact(&mut byte)
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        let m = fx.manager.clone();
+        tokio::task::spawn_blocking(move || m.shutdown()).await.unwrap();
+        let error = adopt.await.unwrap().unwrap_err();
+        assert_eq!(error.code, "firc.launch_failed", "{error:?}");
+        assert_eq!(fx.manager.owner(), Owner::User);
+        assert!(!fx.flag());
+        assert_eq!(*fx.holder.lock().unwrap(), None);
+        assert_eq!(fx.start_pids().len(), 1);
+        assert!(dead(fx.last_pid()));
+    }
+
 }
