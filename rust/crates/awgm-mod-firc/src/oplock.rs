@@ -3,8 +3,11 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use serde::Serialize;
+
 /// Изменяющая операция модуля.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Action {
     Install,
     Upgrade,
@@ -17,11 +20,14 @@ pub enum Action {
 }
 
 /// Наблюдаемое состояние операции; читается, не дожидаясь её конца.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OpStatus {
     pub busy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<Action>,
     /// Ошибка последней операции — до начала следующей.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 

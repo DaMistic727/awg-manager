@@ -1,29 +1,37 @@
-//! Модуль FIRC (BEHAVIOR.md): старт по MODULES.md §4, статус интеграции,
-//! события ядра и штатная остановка. Сетевой движок на этом этапе не
-//! запускается (B35 закрыт до совместимого релиза, разрешение ядра — B7).
+//! Модуль FIRC (BEHAVIOR.md): старт по MODULES.md §4, владение процессом
+//! `fircd`, операции жизненного цикла, статус интеграции, события ядра и
+//! штатная остановка.
 
 mod api;
-mod data;
 mod log;
 
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use awgm_mod_firc::{Data, FIRC_SCHEMA, Manager, OpLock};
 use awgm_proto::core::Core;
 use awgm_proto::env::Env;
 use awgm_proto::exit;
-use awgm_proto::start::{self, bind, fail, hold, serve};
+use awgm_proto::start::{self, bind, fail, serve};
+use tokio::sync::mpsc;
 
 const NAME: &str = "firc";
 /// Корень системы на роутере; тесты подставляют временный каталог.
 const PACKAGE_ROOT: &str = "/";
+/// Иной ненулевой код после `ready`: ядро делает один немедленный перезапуск (B11).
+const CRASH: u8 = 1;
 
 fn main() {
-    // B39: своего в системе модуль пока не создаёт — снимать нечего.
     if std::env::args().nth(1).as_deref() == Some("uninstall") {
-        return;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("рантайм tokio");
+        let code = rt.block_on(awgm_mod_firc::uninstall(|k| std::env::var(k).ok()));
+        std::process::exit(code.into());
     }
-    start::main(|stop| run(|k| std::env::var(k).ok(), stop))
+    start::main(|stop| run(|k| std::env::var(k).ok(), stop));
 }
 
 /// Модуль от чтения окружения до выхода; результат — код выхода (MODULES.md §4).
@@ -37,7 +45,7 @@ async fn run_at(root: PathBuf, get: impl Fn(&str) -> Option<String>, stop: impl 
         Ok(env) => env,
         Err(e) => return fail(exit::CONFIG, e),
     };
-    let _store = match awgm_store::load::<data::Data>(env.data_file.clone(), data::FIRC_SCHEMA, |w| log::warn(w)) {
+    let store = match awgm_store::load::<Data>(env.data_file.clone(), FIRC_SCHEMA, |w| log::warn(w)) {
         Ok(s) => s,
         Err(e) => return fail(exit::CONFIG, e),
     };
@@ -46,22 +54,84 @@ async fn run_at(root: PathBuf, get: impl Fn(&str) -> Option<String>, stop: impl 
         Err(e) => return fail(exit::CONFIG, e),
     };
     let core = Core::from_env(&env, NAME.parse().expect("имя модуля годно"));
-    let app = api::router(api::St { root });
-    let server = serve(listener, app);
-    let code = tokio::select! {
-        () = stop => exit::OK,
-        c = hold(&core) => c,
+    let lock = Arc::new(OpLock::default());
+    let (manager, crash) = match Manager::new(
+        root.clone(),
+        env.run_dir.clone(),
+        store,
+        core.clone(),
+        Arc::clone(&lock),
+        tokio::runtime::Handle::current(),
+    ) {
+        Ok(value) => value,
+        Err(e) => return fail(exit::CONFIG, e),
     };
-    // B7: новых соединений нет, запросы в полёте дорабатывают. Файл сокета снимает ядро.
-    server.close().await;
+    let app = api::router(api::St {
+        root,
+        manager: manager.clone(),
+        lock,
+    });
+    let server = serve(listener, app);
+    let code = lifecycle(&core, &manager, crash, stop).await;
+    // B7/B6: новых соединений нет, запросы в полёте дорабатывают; отмена
+    // операций даёт им завершиться, а shutdown останавливает принадлежащий
+    // fircd. Файл сокета оставляет ядро.
+    log::info("модуль FIRC останавливается");
+    let closing = server.close();
+    let mgr = manager.clone();
+    let stopping = tokio::task::spawn_blocking(move || mgr.shutdown());
+    let _ = tokio::join!(closing, stopping);
     code
+}
+
+async fn lifecycle(
+    core: &Core,
+    manager: &Manager,
+    mut crash: mpsc::UnboundedReceiver<awgm_mod_firc::ExitInfo>,
+    stop: impl Future<Output = ()>,
+) -> u8 {
+    tokio::pin!(stop);
+    let mut events = match start::connected(core).await {
+        Ok(events) => events,
+        Err(code) => return code,
+    };
+    let mgr = manager.clone();
+    let mut converge = tokio::task::spawn_blocking(move || mgr.converge_on_start());
+    let converged = tokio::select! {
+        () = &mut stop => return exit::OK,
+        result = &mut converge => result,
+    };
+    match converged {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::error(format_args!("приведение FIRC: {error}")),
+        Err(error) => log::error(format_args!("приведение FIRC: {error}")),
+    }
+    if let Err(code) = start::ready(core).await {
+        return code;
+    }
+    manager.mark_ready();
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut stop => return exit::OK,
+            Some(info) = crash.recv() => {
+                log::error(format_args!("fircd упал ({info})"));
+                return CRASH;
+            }
+            event = start::next(&mut events) => {
+                if let Err(code) = event {
+                    return code;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use awgm_devkit::TmpDir;
-    use awgm_mod_firc::MINIMUM_VERSION;
+    use awgm_mod_firc::{FIRC_SCHEMA, MINIMUM_VERSION, RESOURCE_STATUS};
     use awgm_proto::events::{CoreEvent, HookName};
     use awgm_proto::manifest::{Capability, Manifest, stamp};
     use awgm_proto::testkit::{FakeCore, Recorded};
@@ -71,6 +141,7 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use serde_json::{Value, json};
     use std::collections::HashMap;
+    use std::sync::Arc;
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use tokio::sync::{mpsc, oneshot};
@@ -100,6 +171,7 @@ mod tests {
         async fn new(name: &str) -> H {
             let d = TmpDir::new(name);
             std::fs::create_dir_all(d.join("data")).unwrap();
+            std::fs::create_dir_all(d.join("run")).unwrap();
             let fake = FakeCore::start(&d.join("c.sock")).await;
             let p = |s: &str| d.join(s).to_string_lossy().into_owned();
             let env = HashMap::from([
@@ -192,6 +264,85 @@ mod tests {
         std::fs::write(info.join("firc.control"), format!("Package: firc\nVersion: {version}\n")).unwrap();
     }
 
+    fn script(path: &Path, body: &str) {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let src = path.with_extension("src");
+        std::fs::write(&src, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        let status = std::process::Command::new("install")
+            .arg("-m755")
+            .arg(&src)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let _ = std::fs::remove_file(&src);
+    }
+
+    fn ready_root(root: &Path) {
+        write_control(root, "0.10.0-1");
+        std::fs::create_dir_all(root.join("opt/etc/firc")).unwrap();
+        std::fs::write(root.join("opt/etc/firc/firc.conf"), "").unwrap();
+    }
+
+    fn write_owner(data: &Path, owner: &str) {
+        std::fs::write(data, format!("{{\"schema\":1,\"owner\":\"{owner}\"}}")).unwrap();
+    }
+
+    fn fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: валидный C-путь, память не сохраняется.
+        assert_eq!(0, unsafe { libc::mkfifo(raw.as_ptr(), 0o600) });
+    }
+
+    fn dead(pid: u32) -> bool {
+        // SAFETY: kill с сигналом 0 не разыменовывает память.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    fn exclusive_body(holder: &Option<String>) -> Value {
+        match holder {
+            Some(holder) => json!({"group": "routing", "holder": holder}),
+            None => json!({"group": "routing"}),
+        }
+    }
+
+    fn exclusive_rules(fake: &FakeCore, holder: Arc<std::sync::Mutex<Option<String>>>) {
+        fake.rule("GET", "/exclusive", 200, exclusive_body(&holder.lock().unwrap()));
+        let f = fake.clone();
+        let h = Arc::clone(&holder);
+        fake.on("POST", "/exclusive", move |_| {
+            let mut guard = h.lock().unwrap();
+            let (status, body) = match guard.as_deref() {
+                None => {
+                    *guard = Some("firc".into());
+                    (204, json!(null))
+                }
+                Some("firc") => (204, json!(null)),
+                Some(name) => {
+                    let mut body = json!({"code": "conflict", "message": format!("включён модуль {name}")});
+                    if name == "shoes" {
+                        body["details"] = json!({"holder": name});
+                    }
+                    (409, body)
+                }
+            };
+            f.rule("GET", "/exclusive", 200, exclusive_body(&guard));
+            f.rule("POST", "/exclusive", status, body);
+        });
+        let f = fake.clone();
+        let h = Arc::clone(&holder);
+        fake.on("DELETE", "/exclusive", move |_| {
+            *h.lock().unwrap() = None;
+            f.rule("GET", "/exclusive", 200, exclusive_body(&None));
+            f.rule("DELETE", "/exclusive", 204, json!(null));
+        });
+        fake.rule("DELETE", "/exclusive", 204, json!(null));
+    }
+
     // B39. Старый файл сокета снимается; сокет 0600; порядок `connected` → `ready`;
     // готовность модуля не ждёт пакета FIRC.
     #[tokio::test]
@@ -213,7 +364,16 @@ mod tests {
         assert!(!h.data().exists(), "файл данных не создаётся при старте");
         let (st, v) = h.status().await;
         assert_eq!(st, 200, "{v}");
-        assert_eq!(v, json!({"state": "absent", "minVersion": MINIMUM_VERSION}));
+        assert_eq!(
+            v,
+            json!({
+                "state": "absent",
+                "minVersion": MINIMUM_VERSION,
+                "owner": "user",
+                "running": false,
+                "op": {"busy": false},
+            })
+        );
         assert_eq!(m.stop().await, exit::OK);
         assert!(h.sock().exists(), "файл сокета снимает ядро");
         assert!(tokio::net::UnixStream::connect(h.sock()).await.is_err());
@@ -230,7 +390,17 @@ mod tests {
         write_control(&root, "0.10.0-1");
         let (st, v) = h.status().await;
         assert_eq!(st, 200, "{v}");
-        assert_eq!(v, json!({"state": "ready", "version": "0.10.0-1", "minVersion": MINIMUM_VERSION}));
+        assert_eq!(
+            v,
+            json!({
+                "state": "ready",
+                "version": "0.10.0-1",
+                "minVersion": MINIMUM_VERSION,
+                "owner": "user",
+                "running": false,
+                "op": {"busy": false},
+            })
+        );
         write_control(&root, "0.9.2-1");
         let (st, v) = h.status().await;
         assert_eq!(st, 200, "{v}");
@@ -366,12 +536,12 @@ mod tests {
         assert_eq!(m.version, VERSION);
         assert_eq!(m.bin, env!("CARGO_PKG_NAME"));
         assert_eq!(m.capabilities, Vec::<Capability>::new());
-        assert!(m.resources.is_empty());
+        assert_eq!(m.resources, [RESOURCE_STATUS]);
         assert!(m.streams.is_empty());
         assert!(m.public.is_empty());
         assert!(m.menu.is_empty());
         assert!(m.ui.routes.is_empty());
-        assert_eq!(m.schema, data::FIRC_SCHEMA);
+        assert_eq!(m.schema, FIRC_SCHEMA);
         let x = m.exclusive.unwrap();
         assert_eq!(x.group, "routing");
         assert!(x.locks.is_empty());
@@ -411,4 +581,263 @@ mod tests {
         assert_eq!(h.fake.requests().len(), start, "события и статус не ходят в ядро");
         assert_eq!(m.stop().await, exit::OK);
     }
+    fn install_default_scripts(h: &H) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let root = h.package_root();
+        let args = h.d.join("args.log");
+        let s99 = h.d.join("s99.log");
+        let proc = h.d.join("proc.log");
+        let fircd = format!(
+            "printf '%s\\n' \"$$ $*\" >> '{}'\n\
+             case \" $* \" in\n\
+               *\" --release \"*) printf '%s\\n' \"release $$\" >> '{}'; exit 0 ;;\n\
+             esac\n\
+             printf '%s\\n' \"start $$\" >> '{}'\n\
+             printf '1' >&3\n\
+             exec 3>&-\n\
+             trap 'printf \"%s\\n\" \"term $$\" >> \"{}\"; exit 0' TERM\n\
+             while :; do sleep 0.05; done",
+            args.display(),
+            proc.display(),
+            proc.display(),
+            proc.display()
+        );
+        script(&root.join("opt/bin/fircd"), &fircd);
+        let init = format!(
+            "printf '%s\\n' \"$*\" >> '{}'\nexit 0",
+            s99.display()
+        );
+        script(&root.join("opt/etc/init.d/S99firc"), &init);
+        (args, s99, proc)
+    }
+
+    fn first_pid(args: &std::path::Path) -> u32 {
+        std::fs::read_to_string(args)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    // B7/B9/B32/B37: старт модуля приводит систему к желаемому состоянию до
+    // `POST /ready`: проверяет право /exclusive, ставит метку и запускает fircd;
+    // SIGTERM останавливает принадлежащий процесс и выходит 0.
+    #[tokio::test]
+    async fn firc_d2_start_converges_before_ready_and_stops_child_on_sigterm() {
+        let h = H::new("d2-converge").await;
+        ready_root(&h.package_root());
+        write_owner(&h.data(), "awgm");
+        let (args, _s99, proc) = install_default_scripts(&h);
+        let holder = Arc::new(std::sync::Mutex::new(Some("firc".to_owned())));
+        exclusive_rules(&h.fake, holder);
+        let started_before_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&started_before_ready);
+        let args_hook = args.clone();
+        h.fake.on("POST", "/ready", move |_| {
+            let text = std::fs::read_to_string(&args_hook).unwrap_or_default();
+            if text.contains("--ready-fd 3") {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        let m = h.started().await;
+        assert!(started_before_ready.load(std::sync::atomic::Ordering::Acquire), "fircd должен стартовать до ready");
+        let requests = h.fake.requests();
+        let get_ex = requests.iter().position(|r| r.method == "GET" && r.path == "/exclusive").expect("GET /exclusive");
+        let ready = requests.iter().position(|r| r.method == "POST" && r.path == "/ready").expect("POST /ready");
+        assert!(get_ex < ready, "право проверено до ready");
+        let (st, v) = h.status().await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["owner"], "awgm");
+        assert_eq!(v["running"], true);
+        assert!(h.package_root().join("opt/etc/firc/disabled").exists());
+        let pid = first_pid(&args);
+        assert!(!dead(pid));
+        assert_eq!(m.stop().await, exit::OK);
+        assert!(dead(pid), "принадлежащий fircd остановлен при выходе");
+        let raw: Value = serde_json::from_slice(&std::fs::read(h.data()).unwrap()).unwrap();
+        assert_eq!(raw["owner"], "awgm");
+        assert!(std::fs::read_to_string(proc).unwrap().contains("start"));
+    }
+
+    // B9/B39: сбой запуска fircd на старте не мешает готовности Rust-модуля:
+    // ready уходит, статус показывает ошибку и running=false.
+    #[tokio::test]
+    async fn firc_d2_convergence_failure_keeps_module_ready_and_reports_error() {
+        let h = H::new("d2-converge-fail").await;
+        ready_root(&h.package_root());
+        write_owner(&h.data(), "awgm");
+        script(&h.package_root().join("opt/bin/fircd"), "exit 7");
+        let holder = Arc::new(std::sync::Mutex::new(Some("firc".to_owned())));
+        exclusive_rules(&h.fake, holder);
+        let m = h.started().await;
+        let (st, v) = h.status().await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["owner"], "awgm");
+        assert_eq!(v["running"], false);
+        assert!(v["lastError"].as_str().unwrap().contains("fircd не готов"), "{v}");
+        assert!(h.package_root().join("opt/etc/firc/disabled").exists());
+        assert_eq!(m.stop().await, exit::OK);
+    }
+
+    // D2/B32/B36: HTTP-ручки adopt/return, статус владельца и процесса,
+    // инвалидации firc.status; возврат подтверждает --release (не --purge) и
+    // запускает S99firc; метод на ручке — 405.
+    #[tokio::test]
+    async fn firc_d2_adopt_return_endpoints_status_and_invalidation() {
+        let h = H::new("d2-adopt-return").await;
+        ready_root(&h.package_root());
+        let (args, s99, proc) = install_default_scripts(&h);
+        let holder = Arc::new(std::sync::Mutex::new(None));
+        exclusive_rules(&h.fake, holder.clone());
+        let m = h.started().await;
+
+        let (st, v) = h.call_at("POST", "/api/m/firc/adopt", Some(VERSION), "").await;
+        assert_eq!((st, v), (204, Value::Null));
+        let (st, status) = h.status().await;
+        assert_eq!(st, 200, "{status}");
+        assert_eq!(status["owner"], "awgm");
+        assert_eq!(status["running"], true);
+        let raw: Value = serde_json::from_slice(&std::fs::read(h.data()).unwrap()).unwrap();
+        assert_eq!(raw["owner"], "awgm");
+        assert!(h.package_root().join("opt/etc/firc/disabled").exists());
+        assert_eq!(holder.lock().unwrap().as_deref(), Some("firc"));
+        assert!(std::fs::read_to_string(&s99).unwrap().lines().any(|l| l == "stop"));
+        let pid = first_pid(&args);
+        assert!(!dead(pid));
+        assert!(h.fake.requests().iter().any(|r| {
+            r.method == "POST" && r.path == "/events" && r.body["resource"] == RESOURCE_STATUS && r.body["reason"] == "adopt"
+        }));
+
+        let (st, v) = h.call_at("GET", "/api/m/firc/adopt", Some(VERSION), "").await;
+        assert_eq!((st, v["code"].as_str()), (405, Some("method_not_allowed")), "{v}");
+
+        let (st, v) = h.call_at("POST", "/api/m/firc/return", Some(VERSION), "").await;
+        assert_eq!((st, v), (204, Value::Null));
+        let (st, status) = h.status().await;
+        assert_eq!(st, 200, "{status}");
+        assert_eq!(status["owner"], "user");
+        assert_eq!(status["running"], false);
+        let raw: Value = serde_json::from_slice(&std::fs::read(h.data()).unwrap()).unwrap();
+        assert_eq!(raw["owner"], "user");
+        assert!(!h.package_root().join("opt/etc/firc/disabled").exists());
+        assert_eq!(*holder.lock().unwrap(), None);
+        assert!(dead(pid));
+        let args_text = std::fs::read_to_string(&args).unwrap();
+        let release = args_text.lines().nth(1).expect("второй вызов fircd — release");
+        assert!(release.contains("--config") && release.contains("--release"), "{release}");
+        assert!(!release.contains("--purge"), "{release}");
+        let s99_text = std::fs::read_to_string(&s99).unwrap();
+        assert!(s99_text.lines().any(|l| l == "start"), "{s99_text}");
+        assert!(std::fs::read_to_string(proc).unwrap().contains("term"));
+        assert!(h.fake.requests().iter().any(|r| {
+            r.method == "POST" && r.path == "/events" && r.body["resource"] == RESOURCE_STATUS && r.body["reason"] == "return"
+        }));
+        assert_eq!(m.stop().await, exit::OK);
+    }
+
+    // B9/B32/B33: отказы операций до изменений возвращают коды контракта и не
+    // трогают пакет/систему.
+    #[tokio::test]
+    async fn firc_d2_operation_refusals_map_to_contract_errors() {
+        let h = H::new("d2-refusals").await;
+        let m = h.started().await;
+        for (path, status, code) in [
+            ("/api/m/firc/adopt", 409, "firc.not_ready"),
+            ("/api/m/firc/return", 409, "firc.owner_user"),
+            ("/api/m/firc/enable", 409, "firc.owner_user"),
+            ("/api/m/firc/disable", 409, "firc.owner_user"),
+            ("/api/m/firc/restart", 409, "firc.owner_user"),
+        ] {
+            let (st, v) = h.call_at("POST", path, Some(VERSION), "").await;
+            assert_eq!((st, v["code"].as_str()), (status, Some(code)), "{path}: {v}");
+            assert!(v["message"].is_string(), "{v}");
+        }
+        assert!(!h.data().exists());
+        let start = h.fake.requests().iter().filter(|r| r.path == "/exclusive").count();
+        assert_eq!(start, 0, "отказы до проверок системы не ходят в /exclusive");
+        assert_eq!(m.stop().await, exit::OK);
+    }
+
+    // B33/B32: обрыв HTTP-клиента не отменяет начатую операцию adopt; вторая
+    // операция, пока первая держит OpLock, получает 409 firc.busy и ничего не
+    // меняет; после освобождения операция доходит до конца.
+    #[tokio::test]
+    async fn firc_b33_http_disconnect_does_not_cancel_and_second_is_busy() {
+        let h = H::new("d2-disconnect").await;
+        ready_root(&h.package_root());
+        let (args, s99, _proc) = install_default_scripts(&h);
+        let armed = h.d.join("armed");
+        let release = h.d.join("release");
+        fifo(&armed);
+        fifo(&release);
+        let release_writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&release)
+            .unwrap();
+        let slow_s99 = format!(
+            "printf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$1\" in\n\
+               stop) printf x > '{}'; read _ < '{}' ;;\n\
+             esac\n\
+             exit 0",
+            s99.display(),
+            armed.display(),
+            release.display()
+        );
+        script(&h.package_root().join("opt/etc/init.d/S99firc"), &slow_s99);
+        let holder = Arc::new(std::sync::Mutex::new(None));
+        exclusive_rules(&h.fake, holder.clone());
+        let m = h.started().await;
+
+        let armed_reader = tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut byte = [0u8; 1];
+            std::fs::File::open(&armed).unwrap().read_exact(&mut byte).unwrap();
+        });
+        let mut stream = tokio::net::UnixStream::connect(h.sock()).await.unwrap();
+        {
+            use tokio::io::AsyncWriteExt;
+            let request = format!(
+                "POST /api/m/firc/adopt HTTP/1.1\r\nHost: localhost\r\n{HEADER_CORE_VERSION}: {VERSION}\r\nContent-Length: 0\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+        }
+        armed_reader.await.unwrap();
+
+        // Клиент оборвал соединение (сокет закрыт), пока adopt ждёт завершения
+        // S99firc stop.
+        drop(stream);
+        let (st, v) = h.call_at("POST", "/api/m/firc/enable", Some(VERSION), "").await;
+        assert_eq!((st, v["code"].as_str()), (409, Some("firc.busy")), "{v}");
+        assert!(!std::fs::read_to_string(&s99).unwrap().contains("start"));
+        assert!(!std::fs::read_to_string(&args).map(|t| t.contains("--ready-fd 3")).unwrap_or(false));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        h.fake.on("POST", "/events", move |r| {
+            if r.body["resource"] == RESOURCE_STATUS && r.body["reason"] == "adopt" {
+                let _ = tx.send(());
+            }
+        });
+        use std::io::Write;
+        let mut writer = release_writer;
+        writer.write_all(b"x\n").unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        rx.recv().await.expect("adopt должен завершиться после обрыва клиента");
+        let (st, status) = h.status().await;
+        assert_eq!(st, 200, "{status}");
+        assert_eq!(status["owner"], "awgm");
+        assert_eq!(status["running"], true);
+        assert!(std::fs::read_to_string(&args).unwrap().contains("--ready-fd 3"));
+        assert_eq!(holder.lock().unwrap().as_deref(), Some("firc"));
+        let raw: Value = serde_json::from_slice(&std::fs::read(h.data()).unwrap()).unwrap();
+        assert_eq!(raw["owner"], "awgm");
+        assert_eq!(m.stop().await, exit::OK);
+    }
+
 }
