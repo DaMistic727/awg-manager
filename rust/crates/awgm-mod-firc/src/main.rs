@@ -10,10 +10,10 @@ mod tests;
 
 use std::convert::Infallible;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use awgm_mod_firc::{Data, ExitInfo, FIRC_SCHEMA, Manager, OpLock};
+use awgm_mod_firc::{Data, ExitInfo, FIRC_SCHEMA, Manager, OpLock, PackageManager};
 use awgm_proto::core::Core;
 use awgm_proto::env::Env;
 use awgm_proto::exit;
@@ -58,10 +58,30 @@ async fn run_at(root: PathBuf, get: impl Fn(&str) -> Option<String>, stop: impl 
         Ok(value) => value,
         Err(error) => return start::fail(exit::CONFIG, error),
     };
+    let ipk_dir = if root == Path::new("/") {
+        PathBuf::from(awgm_mod_firc::IPK_DIR)
+    } else {
+        module
+            .env
+            .run_dir
+            .parent()
+            .unwrap_or(&module.env.run_dir)
+            .join("firc-pkg")
+    };
+    let packages = match PackageManager::new(
+        root.clone(),
+        ipk_dir,
+        module.env.fetch.clone(),
+        manager.clone(),
+    ) {
+        Ok(packages) => packages,
+        Err(e) => return start::fail(exit::CONFIG, e),
+    };
     let app = api::router(api::St {
         root,
         manager: manager.clone(),
         lock,
+        packages,
     });
     let server = module.serve(app);
     let code = module::until(stop, lifecycle(&core, &manager, crash)).await;

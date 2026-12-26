@@ -5,10 +5,12 @@ use super::*;
 impl Manager {
     /// Идемпотентно приводит систему к желаемому состоянию: восстановление
     /// незавершённой смены владельца, затем запуск принадлежащего `fircd`.
-    fn reconcile_owned(
+    pub(super) fn reconcile_owned(
         &self,
         ready_deadline: Instant,
-        cleanup_deadline: Instant,
+        ready_budget: Duration,
+        stop_grace: Duration,
+        cleanup_deadline: Option<Instant>,
         touched: &mut bool,
     ) -> Result<bool, Failure> {
         if self.owner() != Owner::Awgm {
@@ -38,21 +40,15 @@ impl Manager {
         }
         let launch = self.launch_spec(&info)?;
         if Instant::now() >= ready_deadline {
-            return Err(Failure::new(
-                502,
-                "firc.launch_failed",
-                "срок стартового сведения FIRC истёк до запуска fircd",
-            ));
+            let message = if cleanup_deadline.is_some() {
+                "срок стартового сведения FIRC истёк до запуска fircd"
+            } else {
+                "срок запуска fircd истёк"
+            };
+            return Err(Failure::new(502, "firc.launch_failed", message));
         }
         *touched = true;
-        let ready_budget = ready_deadline.saturating_duration_since(Instant::now());
-        self.start_process_until(
-            launch,
-            ready_deadline,
-            ready_budget,
-            self.timings.stop_start_grace,
-            Some(cleanup_deadline),
-        )?;
+        self.start_process_until(launch, ready_deadline, ready_budget, stop_grace, cleanup_deadline)?;
         Ok(true)
     }
 
@@ -69,8 +65,15 @@ impl Manager {
             .recover_pending_start(Some(deadline))
             .map_err(|error| error.failure)
             .and_then(|()| {
-                self.reconcile_owned(ready_deadline, deadline, &mut touched)
-                    .map(drop)
+                let ready_budget = ready_deadline.saturating_duration_since(Instant::now());
+                self.reconcile_owned(
+                    ready_deadline,
+                    ready_budget,
+                    self.timings.stop_start_grace,
+                    Some(deadline),
+                    &mut touched,
+                )
+                .map(drop)
             });
         if let Err(error) = &result {
             self.set_last_error(Some(error.message.clone()));

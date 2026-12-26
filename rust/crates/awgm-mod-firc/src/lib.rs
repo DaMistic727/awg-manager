@@ -12,7 +12,19 @@ mod manager;
 mod opkg;
 mod oplock;
 mod package;
+mod pkgcheck;
+mod pkgfeed;
+mod pkgflow;
+mod pkgmanager;
+mod pkgobtain;
 mod pkgops;
+mod pkgremove;
+#[cfg(test)]
+#[path = "tests/package_support.rs"]
+mod package_support;
+#[cfg(test)]
+#[path = "tests/pkgtest.rs"]
+mod pkgtest;
 mod process;
 pub mod proxy;
 mod system;
@@ -32,7 +44,10 @@ pub use package::{
     MINIMUM_VERSION, PackageInfo, PackageStateError, UnsupportedReason, binary_path,
     compare_versions, detect, is_supported,
 };
+pub use pkgcheck::CheckSnapshot;
+pub use pkgmanager::{IPK_DIR, PackageManager};
 pub use pkgops::{PackageOpError, PackageOps, Prepared};
+pub use pkgremove::PreparedUninstall;
 pub use process::{
     ExitInfo, ExitWatcher, FircdProcess, LaunchRefused, LaunchSpec, ProcessControl, ReadyCancel,
     ReadyError, TerminateError, TrackedReadyError, WaitError,

@@ -125,6 +125,7 @@ use support::{holder_is_firc, holder_is_firc_value, right_conflict};
 mod converge;
 mod failure;
 mod ownership;
+mod pkg;
 mod process;
 mod recovery;
 mod state;

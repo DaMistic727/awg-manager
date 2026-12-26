@@ -22,6 +22,10 @@ const WRITES: &[(&str, &str, &str)] = &[
     ("POST", "/api/m/firc/restart", ""),
 ];
 
+#[path = "tests/package.rs"]
+mod package;
+#[path = "tests/package_support.rs"]
+mod package_support;
 struct H {
     rig: Rig,
     root: PathBuf,
