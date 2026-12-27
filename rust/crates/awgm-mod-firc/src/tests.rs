@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+mod proxy;
+
 const WRITES: &[(&str, &str, &str)] = &[
     ("POST", "/api/m/firc/adopt", ""),
     ("POST", "/api/m/firc/return", ""),
@@ -223,7 +225,7 @@ fn firc_b39_manifest_is_valid_and_minimal() {
     assert_eq!(m.version, VERSION);
     assert_eq!(m.bin, env!("CARGO_PKG_NAME"));
     assert_eq!(m.capabilities, Vec::<Capability>::new());
-    assert_eq!(m.resources, [RESOURCE_STATUS]);
+    assert_eq!(m.resources, [RESOURCE_STATUS, awgm_mod_firc::proxy::RESOURCE_DATA]);
     assert!(m.streams.is_empty());
     assert!(m.public.is_empty());
     assert!(m.menu.is_empty());
