@@ -1,13 +1,15 @@
-//! API модуля FIRC за прокси ядра (B15, B16, B39). Здесь — статус интеграции
-//! и операции жизненного цикла владельца (B32, B36, B7, B25); прокси `/v1/*`
-//! подключается отдельно и в D2 не зовётся.
+//! API модуля FIRC за прокси ядра (B15, B16, B39): статус интеграции,
+//! операции жизненного цикла владельца (B32, B36, B7, B25) и доменный
+//! прокси `/v1/*` (B15–B20).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use awgm_mod_firc::proxy::Proxy;
 use awgm_mod_firc::{
     Action, Failure, MINIMUM_VERSION, Manager, OpLock, PackageInfo, UnsupportedReason, detect,
 };
+use awgm_proto::core::Core;
 use awgm_proto::error::{Code, ErrorBody};
 use awgm_proto::fail::Fail;
 use awgm_proto::routes::{refusals, same_version};
@@ -15,7 +17,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Json;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use serde::Serialize;
 
 pub const STATUS_PATH: &str = "/api/m/firc/status";
@@ -27,6 +29,8 @@ pub struct St {
     pub root: PathBuf,
     pub manager: Manager,
     pub lock: Arc<OpLock>,
+    pub core: Core,
+    pub proxy: Arc<Proxy>,
 }
 
 pub fn router(st: St) -> Router {
@@ -36,11 +40,12 @@ pub fn router(st: St) -> Router {
         .route("/api/m/firc/return", post(return_to_user))
         .route("/api/m/firc/enable", post(enable))
         .route("/api/m/firc/disable", post(disable))
-        .route("/api/m/firc/restart", post(restart));
+        .route("/api/m/firc/restart", post(restart))
+        .route("/api/m/firc/{*rest}", any(crate::v1::route));
     same_version(refusals(app)).with_state(st)
 }
 
-fn to_fail(Failure { status, code, message, details }: Failure) -> Fail {
+pub(crate) fn to_fail(Failure { status, code, message, details }: Failure) -> Fail {
     let http = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     Fail(http, ErrorBody { code, message, details })
 }

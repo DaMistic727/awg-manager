@@ -7,12 +7,14 @@ mod api;
 mod testutil;
 #[cfg(test)]
 mod tests;
+mod v1;
 
 use std::convert::Infallible;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use awgm_mod_firc::proxy::{DEFAULT_SOCKET, Proxy};
 use awgm_mod_firc::{Data, ExitInfo, FIRC_SCHEMA, Manager, OpLock};
 use awgm_proto::core::Core;
 use awgm_proto::env::Env;
@@ -27,6 +29,15 @@ const NAME: &str = "firc";
 const PACKAGE_ROOT: &str = "/";
 /// Иной ненулевой код после `ready`: ядро делает один немедленный перезапуск (B11).
 const CRASH: u8 = 1;
+
+/// Сокет `fircd`: на роутере — `/tmp/firc/firc.sock`, в тестах — под корнем пакета.
+fn upstream_socket(root: &Path) -> PathBuf {
+    if root == Path::new("/") {
+        PathBuf::from(DEFAULT_SOCKET)
+    } else {
+        root.join("tmp/firc/firc.sock")
+    }
+}
 
 fn main() {
     start::main(awgm_mod_firc::uninstall(|k| std::env::var(k).ok()), run);
@@ -58,13 +69,17 @@ async fn run_at(root: PathBuf, get: impl Fn(&str) -> Option<String>, stop: impl 
         Ok(value) => value,
         Err(error) => return start::fail(exit::CONFIG, error),
     };
+    let proxy = Arc::new(Proxy::new(upstream_socket(&root)));
     let app = api::router(api::St {
         root,
         manager: manager.clone(),
         lock,
+        core: core.clone(),
+        proxy: Arc::clone(&proxy),
     });
     let server = module.serve(app);
-    let code = module::until(stop, lifecycle(&core, &manager, crash)).await;
+    let code = module::until(stop, lifecycle(&core, &manager, &proxy, crash)).await;
+    proxy.set_viewers(false);
     // B7/B6: новых соединений нет, запросы в полёте дорабатывают; отмена
     // операций даёт им завершиться, а shutdown останавливает принадлежащий
     // fircd. Файл сокета оставляет ядро.
@@ -79,6 +94,7 @@ async fn run_at(root: PathBuf, get: impl Fn(&str) -> Option<String>, stop: impl 
 async fn lifecycle(
     core: &Core,
     manager: &Manager,
+    proxy: &Proxy,
     mut crash: mpsc::UnboundedReceiver<ExitInfo>,
 ) -> Result<Infallible, u8> {
     let mut events = start::connected(core).await?;
@@ -98,7 +114,9 @@ async fn lifecycle(
                 return Err(CRASH);
             }
             event = start::next(&mut events) => {
-                event?;
+                if let awgm_proto::events::CoreEvent::Viewers { present } = event? {
+                    proxy.set_viewers(present);
+                }
             }
         }
     }
